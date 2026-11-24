@@ -83,6 +83,10 @@ class OwnerMissing:
 GrantWriteResult: TypeAlias = GrantsWritten | GrantError | LockBusy | OwnerMissing
 
 
+class RawQueries(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
 class Transactions(Protocol):
     def tx(self, *, timeout: timedelta) -> "PrismaTransactionManager": ...
 
@@ -164,7 +168,7 @@ async def write_grants_in(
     return GrantsWritten(object_permission_id, MappingProxyType(dict(grants)))
 
 
-async def bounded_lock_wait(tx: "PrismaTransaction", lock_wait: timedelta) -> None:
+async def bounded_lock_wait(tx: RawQueries, lock_wait: timedelta) -> None:
     await tx.query_raw("SELECT set_config('lock_timeout', $1, true)", f"{int(lock_wait.total_seconds() * 1000)}ms")
 
 
@@ -233,15 +237,13 @@ class StillGranted:
 _HOLDERS: Final = TypeAdapter(tuple[GrantHolder, ...])
 
 
-async def grant_holders(
-    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
-) -> tuple[GrantHolder, ...]:
+async def grant_holders(tx: RawQueries, server_id: str, profile_ids: Set[str] | None = None) -> tuple[GrantHolder, ...]:
     lowered: Final = None if profile_ids is None else sorted(frozenset(p.lower() for p in profile_ids))
     return _HOLDERS.validate_python(await tx.query_raw(_HOLDERS_SQL, server_id, lowered))
 
 
 async def lock_server_unless_granted(
-    tx: "PrismaTransaction", server_id: str, profile_ids: Set[str] | None = None
+    tx: RawQueries, server_id: str, profile_ids: Set[str] | None = None
 ) -> StillGranted | None:
     if not await tx.query_raw(_LOCK_SERVER_SQL, server_id):
         return None
