@@ -27,9 +27,6 @@ if TYPE_CHECKING:
 CUSTOM_KEY_WRITER_GRANTS: Final = (
     "mcp_auth_profiles cannot be set on a key this deployment writes with its own key writer."
 )
-GRANTS_WITH_BUDGET_OR_PROJECT: Final = (
-    "mcp_auth_profiles cannot be set in the same update as soft_budget or project_id yet."
-)
 
 
 @dataclass(frozen=True, slots=True)
