@@ -1,12 +1,12 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 from uuid import uuid4
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -249,3 +249,38 @@ async def lock_server_unless_granted(
         return None
     holders: Final = await grant_holders(tx, server_id, profile_ids)
     return StillGranted(holders) if holders else None
+
+
+_STORED_GRANTS_SQL: Final = """
+SELECT object_permission_id, mcp_auth_profiles FROM "LiteLLM_ObjectPermissionTable"
+WHERE object_permission_id = ANY($1::text[])
+  AND jsonb_typeof(mcp_auth_profiles) = 'object' AND mcp_auth_profiles <> '{}'::jsonb
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredGrantRow:
+    object_permission_id: str
+    mcp_auth_profiles: JsonValue
+
+
+_STORED_GRANT_ROWS: Final = TypeAdapter(tuple[_StoredGrantRow, ...])
+_PROFILE_BY_SERVER: Final = TypeAdapter(Mapping[str, str])
+
+
+def _readable(raw: JsonValue) -> Mapping[str, str] | None:
+    try:
+        return _PROFILE_BY_SERVER.validate_python(raw, strict=True)
+    except ValidationError:
+        return None
+
+
+async def stored_grants(
+    database: RawQueries, object_permission_ids: Iterable[str | None]
+) -> Mapping[str, Mapping[str, str]]:
+    wanted: Final = sorted({permission_id for permission_id in object_permission_ids if permission_id})
+    if not wanted:
+        return MappingProxyType({})
+    rows: Final = _STORED_GRANT_ROWS.validate_python(await database.query_raw(_STORED_GRANTS_SQL, wanted))
+    readable: Final = ((row.object_permission_id, _readable(row.mcp_auth_profiles)) for row in rows)
+    return MappingProxyType({permission_id: grants for permission_id, grants in readable if grants})
