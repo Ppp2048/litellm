@@ -45,6 +45,7 @@ from litellm.proxy.mcp_server.auth_profile_writes import (
     ProfileWriteRefusal,
     prepare_profile_write,
 )
+from litellm.proxy.mcp_server.auth_profiles import profile_host_error
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -1488,6 +1489,33 @@ async def _update_mcp_server_row(
     )
 
 
+_HAS_STORED_PROFILES_SQL: Final = (
+    'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id = $1 AND additional_auth IS NOT NULL'
+)
+
+
+async def _host_edit_meets_stored_profiles(
+    prisma_client: PrismaClient, server_id: str, data_dict: Mapping[str, object]
+) -> bool:
+    moves_off_profile_hosts: Final = (
+        profile_host_error(
+            server_id,
+            transport=data_dict.get("transport"),
+            is_byok=bool(data_dict.get("is_byok")),
+            spec_path=data_dict.get("spec_path"),
+        )
+        is not None
+    )
+    if not moves_off_profile_hosts:
+        return False
+    try:
+        return bool(await prisma_client.writer_db.query_raw(_HAS_STORED_PROFILES_SQL, server_id))
+    except Exception as error:
+        if PrismaDBExceptionHandler.postgres_sqlstate(error) == _UNDEFINED_COLUMN_SQLSTATE:
+            return False
+        raise
+
+
 async def update_mcp_server(
     prisma_client: PrismaClient,
     data: UpdateMCPServerRequest,
@@ -1645,21 +1673,32 @@ async def update_mcp_server(
 
         data_dict["credentials"] = Json(None)
 
+    profile_write: Final = (
+        profile_edit
+        if profile_edit is not None
+        else ProfileEdit()
+        if await _host_edit_meets_stored_profiles(prisma_client, data.server_id, data_dict)
+        else None
+    )
     updated_mcp_server: Final = await _update_mcp_server_row(
         prisma_client,
         server_id=data.server_id,
         data_dict=data_dict,
         expected_updated_at=expected_updated_at,
         prepare_profiles=None
-        if profile_edit is None
+        if profile_write is None
         else partial(
-            prepare_profile_write, server_id=data.server_id, edit=profile_edit, signing_key=get_salt_key() or ""
+            prepare_profile_write,
+            server_id=data.server_id,
+            edit=profile_write,
+            changes=data_dict,
+            signing_key=get_salt_key() or "",
         ),
     )
 
     if isinstance(updated_mcp_server, McpIdentifierConflict | ProfileWriteRefusal):
         return updated_mcp_server
-    if profile_edit is not None and updated_mcp_server is not None:
+    if profile_write is not None and updated_mcp_server is not None:
         await publish_config_change_for_object_type("litellm_mcpservertable")
     _decrypt_env_vars_on_returned_row(updated_mcp_server)
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
