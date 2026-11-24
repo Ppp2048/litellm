@@ -15,8 +15,6 @@ from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_au
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 
 if TYPE_CHECKING:
-    from prisma import types as prisma_types
-
     from litellm.proxy.db.prisma_client import PrismaTransaction, PrismaTransactionManager
 
 OwnerKind: TypeAlias = Literal["key", "team", "agent"]
@@ -58,7 +56,7 @@ class NewOwner:
 
 @dataclass(frozen=True, slots=True)
 class PermissionGrantWrite:
-    permission: "prisma_types.LiteLLM_ObjectPermissionTableUpdateInput"
+    permission: Mapping[str, object]
     grants: Mapping[str, str]
     reachable: Set[str]
     config_profiles: Mapping[str, Sequence[MCPAuthProfile]]
