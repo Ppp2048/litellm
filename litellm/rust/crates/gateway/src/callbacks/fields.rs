@@ -11,7 +11,7 @@ use litellm_callbacks::{
 };
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::{
-    Affiliation, Caller, Credential, Named, StoredKey, Team,
+    Affiliation, Caller, Credential, Named, StoredKey, Team, Via,
     record::{Budget, Label},
 };
 use litellm_gateway_inference::{
@@ -102,6 +102,13 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
             None,
         ),
     };
+    let Belonging {
+        user_email,
+        user_spend,
+        user_max_budget,
+        team_spend,
+        team_max_budget,
+    } = belonging(identity);
     Charged {
         key_hash,
         key_alias,
@@ -116,6 +123,71 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
         max_budget: budget.and_then(|budget| budget.max),
         budget_reset_at,
         metadata,
+        user_email,
+        user_spend,
+        user_max_budget,
+        team_spend,
+        team_max_budget,
+    }
+}
+
+/// What the proxy logs of a caller's owner and team, `user_api_key_user_*` and
+/// `user_api_key_team_*`.
+#[derive(Default)]
+struct Belonging {
+    user_email: Option<String>,
+    user_spend: Option<f64>,
+    user_max_budget: Option<f64>,
+    team_spend: Option<f64>,
+    team_max_budget: Option<f64>,
+}
+
+/// A key's team values are those the cached key copies of its team. Its owner's are those of the
+/// owner's row, as `return_user_api_key_auth_obj` sets them over the key's own, or the key's own
+/// for a key whose owner has no row, with the email of the JWT a mapped key was reached by. The owner's budget is `effective_max_budget()`, which is its
+/// `max_budget` since a user with rollover credit goes to Python. A JWT logs the email the core
+/// read for it and its team row's values, as `auth_from_result` builds it with `team_grants`, and
+/// no owner spend or budget. The master key logs none.
+fn belonging(identity: &Authenticated<NativeRows>) -> Belonging {
+    let holder = &identity.affiliation.holder;
+    let team_row = || match holder.team() {
+        Some(Team::Row(team)) => Some(team.budget),
+        Some(Team::Unstored(_) | Team::KeyCopy(_)) | None => None,
+    };
+    match &identity.credential {
+        Credential::MasterKey => Belonging::default(),
+        Credential::Key { key, via } => {
+            let team = key.copied_team_budget();
+            let own_email = match via {
+                Via::OwnToken => key.copied_owner().email.as_deref().map(str::to_owned),
+                Via::MappedJwt(jwt) => jwt.user_email.clone(),
+            };
+            let (user_email, user_spend, user_max_budget) =
+                match holder.user().and_then(Named::stored) {
+                    Some(owner) => (
+                        owner.record.user_email.clone(),
+                        Some(owner.record.budget.spend),
+                        owner.record.budget.max,
+                    ),
+                    None => (own_email, key.copied_owner().spend, None),
+                };
+            Belonging {
+                user_email,
+                user_spend,
+                user_max_budget,
+                team_spend: team.spend,
+                team_max_budget: team.max_budget,
+            }
+        }
+        Credential::Jwt { jwt, .. } => {
+            let team = team_row();
+            Belonging {
+                user_email: jwt.user_email.clone(),
+                team_spend: team.map(|budget| budget.spend),
+                team_max_budget: team.and_then(|budget| budget.max),
+                ..Belonging::default()
+            }
+        }
     }
 }
 
@@ -510,8 +582,16 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
+    use std::sync::Arc;
+
     use super::*;
-    use crate::{callbacks::payloads::LoggingPayloads, host::auth::UserRow};
+    use crate::{
+        callbacks::payloads::LoggingPayloads,
+        host::{
+            Key,
+            auth::{CopiedOwner, CopiedTeamBudget, UserRow},
+        },
+    };
 
     /// Runs `look` on a fresh record of a Messages call holding a body that names `claude`.
     fn on_a_call<R>(look: impl FnOnce(&mut CallState) -> R) -> R {
@@ -843,6 +923,11 @@ mod tests {
                 holder: Holder::Member {
                     user: Named::Stored(UserRow::from(UserRecord {
                         user_id: "u1".to_owned(),
+                        user_email: Some("u1@example.com".to_owned()),
+                        budget: Budget {
+                            max: Some(5.0),
+                            spend: 1.0,
+                        },
                         ..UserRecord::default()
                     })),
                     team: Team::Row(TeamRecord {
@@ -868,6 +953,34 @@ mod tests {
                 ..EndUserRecord::default()
             },
         )
+    }
+
+    fn owner_copies() -> Authenticated<NativeRows> {
+        Authenticated::from(Caller {
+            credential: Credential::Key {
+                key: Key::stored("stored", None).with_copies(
+                    CopiedTeamBudget {
+                        spend: Some(4.0),
+                        max_budget: Some(40.0),
+                    },
+                    CopiedOwner {
+                        email: Some(Arc::from("u1@example.com")),
+                        spend: Some(3.0),
+                    },
+                ),
+                via: Via::OwnToken,
+            },
+            affiliation: Affiliation {
+                holder: Holder::Member {
+                    user: Named::Unstored("u1".to_owned()),
+                    team: Team::Unstored("t1".to_owned()),
+                    membership: None,
+                },
+                org: None,
+                project: None,
+            },
+            end_user: None,
+        })
     }
 
     fn unstored() -> Authenticated<NativeRows> {
@@ -949,6 +1062,26 @@ mod tests {
             end_user_id: Some("e1".to_owned()),
             spend: Some(0.0),
             metadata: Some(Map::new()),
+            user_email: Some("u1@example.com".to_owned()),
+            user_spend: Some(1.0),
+            user_max_budget: Some(5.0),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_key_whose_owner_has_no_row_logs_its_own_copies(
+        owner_copies(),
+        Charged {
+            key_hash: Some("stored".to_owned()),
+            team: Some(Label {
+                id: "t1".to_owned(),
+                alias: None,
+            }),
+            spend: Some(0.0),
+            metadata: Some(Map::new()),
+            user_email: Some("u1@example.com".to_owned()),
+            user_spend: Some(3.0),
+            team_spend: Some(4.0),
+            team_max_budget: Some(40.0),
             ..Charged::default()
         }
     )]
@@ -1003,6 +1136,7 @@ mod tests {
                 id: "t1".to_owned(),
                 alias: Some("team one".to_owned()),
             }),
+            team_spend: Some(0.0),
             ..Charged::default()
         }
     )]

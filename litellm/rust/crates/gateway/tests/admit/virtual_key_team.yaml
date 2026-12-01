@@ -1,7 +1,7 @@
 # A virtual key in a team has its team read natively. A team that holds only what the native app
-# honors, its model list included, is found, and its key still goes to Python, since the native
-# spend log charges no team yet. A team that holds a limit, a budget or the per-model limits or
-# priority in its metadata goes to Python over that column. A team whose metadata holds anything
+# honors, its model list included, is served, and the native spend log charges the team. A team
+# with a budget goes to Python while Python reserves budgets. A team that holds a limit or the
+# per-model limits or priority in its metadata goes to Python over that column. A team whose metadata holds anything
 # else, or a model entry the model rule does not read, is not native, and neither is the UI team
 # or a team with no row.
 config:
@@ -42,23 +42,19 @@ requests:
   - name: a key in a team that holds nothing else
     headers: {authorization: Bearer sk-plain}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: team
+    expect: rust
 
   - name: a key in a team with a model list
     headers: {authorization: Bearer sk-listed}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: python
-    reason: credential
-    over: team
+    expect: rust
 
   - name: a key in a team with a budget
     headers: {authorization: Bearer sk-capped}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
-    reason: credential
-    over: max_budget
+    reason: settings
+    over: general_settings.disable_budget_reservation
 
   - name: a key in a team with a rate limit
     headers: {authorization: Bearer sk-limited}
